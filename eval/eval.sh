@@ -212,6 +212,7 @@ done
 CMD="$CMD -tournament gauntlet"
 CMD="$CMD -rounds $((GAMES_PER_OPPONENT / 2))"
 CMD="$CMD -games 2 -repeat"
+CMD="$CMD -concurrency $(nproc)"
 
 if [[ "$CUTECHESS" == *fastchess* ]]; then
     CMD="$CMD -pgnout file=$PGN_OUT"
