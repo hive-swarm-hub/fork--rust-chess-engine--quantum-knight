@@ -180,6 +180,8 @@ fn main() {
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -207,6 +209,8 @@ const PAWN_CACHE_MASK: usize = PAWN_CACHE_SIZE - 1;
 const HISTORY_LIMIT: i32 = 32_000;
 const CAPTURE_HISTORY_PIECES: usize = 6;
 const CAPTURE_HISTORY_LIMIT: i32 = 16_000;
+const CONTHIST_PIECES: usize = 384; // 6 piece types × 64 squares
+const CONTHIST_LIMIT: i32 = 16_384;
 const MAX_TIME_SEARCH_DEPTH: i32 = 64;
 const PHASE_TOTAL: i32 = 24;
 const SEE_PRUNE_MARGIN: i32 = 80;
@@ -472,6 +476,98 @@ impl Default for TTEntry {
     }
 }
 
+// Shared transposition table using lock-less Hyatt XOR technique.
+// Each logical slot = 2 AtomicU64: check = hash ^ data, data = packed entry.
+// Threads can read/write concurrently without locks — occasional hash collisions
+// are benign (the key check will reject corrupt entries).
+#[derive(Clone)]
+struct SharedTT {
+    table: Arc<Vec<AtomicU64>>,
+    mask: usize,
+}
+
+impl SharedTT {
+    fn new(size: usize) -> Self {
+        let mut v = Vec::with_capacity(size * 2);
+        for _ in 0..size * 2 {
+            v.push(AtomicU64::new(0));
+        }
+        SharedTT { table: Arc::new(v), mask: size - 1 }
+    }
+
+    fn probe(&self, hash: u64) -> Option<TTEntry> {
+        let idx = (hash as usize & self.mask) * 2;
+        let check = self.table[idx].load(Ordering::Relaxed);
+        let data = self.table[idx + 1].load(Ordering::Relaxed);
+        if check ^ data != hash {
+            return None;
+        }
+        let (depth, flag, score, best_move) = unpack_tt_data(data);
+        Some(TTEntry { key: hash, depth, score, flag, best_move })
+    }
+
+    fn store(&self, hash: u64, depth: i32, flag: u8, score: i32, best_move: Option<ChessMove>) {
+        let idx = (hash as usize & self.mask) * 2;
+        let old_data = self.table[idx + 1].load(Ordering::Relaxed);
+        let old_check = self.table[idx].load(Ordering::Relaxed);
+        let old_hash = old_check ^ old_data;
+        if old_hash != 0 && old_hash != hash {
+            let (old_depth, _, _, _) = unpack_tt_data(old_data);
+            if depth < old_depth {
+                return;
+            }
+        }
+        let data = pack_tt_data(depth, flag, score, best_move);
+        self.table[idx + 1].store(data, Ordering::Relaxed);
+        self.table[idx].store(hash ^ data, Ordering::Relaxed);
+    }
+}
+
+// Pack: bits 0-7=depth(i8), bits 8-15=flag(u8), bits 16-47=score(i32), bits 48-63=move(u16)
+// Score is stored full 32-bit to preserve MATE_SCORE values (up to 100,000).
+fn pack_tt_data(depth: i32, flag: u8, score: i32, best_move: Option<ChessMove>) -> u64 {
+    let d = depth.clamp(-128, 127) as u8;
+    let s = score as u32;
+    let mv = best_move.map_or(0u16, |m| {
+        let src = m.get_source().to_index() as u16;
+        let dst = m.get_dest().to_index() as u16;
+        let promo = m.get_promotion().map_or(0u16, |p| p.to_index() as u16 + 1);
+        src | (dst << 6) | (promo << 12)
+    });
+    (d as u64) | ((flag as u64) << 8) | ((s as u64) << 16) | ((mv as u64) << 48)
+}
+
+fn unpack_tt_data(data: u64) -> (i32, u8, i32, Option<ChessMove>) {
+    let d = (data & 0xFF) as i8 as i32;
+    let flag = ((data >> 8) & 0xFF) as u8;
+    let s = ((data >> 16) & 0xFFFF_FFFF) as u32 as i32;
+    let mv_raw = ((data >> 48) & 0xFFFF) as u16;
+    let best_move = if mv_raw == 0 {
+        None
+    } else {
+        let src = mv_raw & 0x3F;
+        let dst = (mv_raw >> 6) & 0x3F;
+        let promo_idx = (mv_raw >> 12) & 0xF;
+        let promo = if promo_idx == 0 {
+            None
+        } else {
+            match promo_idx - 1 {
+                1 => Some(Piece::Knight),
+                2 => Some(Piece::Bishop),
+                3 => Some(Piece::Rook),
+                4 => Some(Piece::Queen),
+                _ => None,
+            }
+        };
+        Some(ChessMove::new(
+            unsafe { Square::new(src as u8) },
+            unsafe { Square::new(dst as u8) },
+            promo,
+        ))
+    };
+    (d, flag, s, best_move)
+}
+
 #[derive(Clone, Copy)]
 struct EvalCacheEntry {
     key: u64,
@@ -561,22 +657,17 @@ struct RawSearchResult {
     pv_uci: Vec<String>,
 }
 
-struct RootChunkResult {
-    best_move: Option<ChessMove>,
-    best_score: i32,
-    nodes: u64,
-    tt: Vec<TTEntry>,
-}
-
 struct RustAlphaBetaEngine {
     depth: i32,
     threads: usize,
     nodes: u64,
-    tt: Vec<TTEntry>,
+    tt: SharedTT,
+    stop_flag: Arc<AtomicBool>,
     killer_moves: Vec<[Option<ChessMove>; 2]>,
     history_heuristic: Vec<i32>,
     capture_history: Vec<i16>,
     countermove: Vec<Option<ChessMove>>, // indexed by previous move's move_key
+    conthist: Vec<i16>,                  // continuation history: [prev_piece_sq * 384 + curr_piece_sq]
     move_stack: Vec<Option<ChessMove>>,  // move played at each ply for countermove tracking
     eval_stack: Vec<i32>,                // static eval at each ply for improving detection
     eval_cache: Vec<EvalCacheEntry>,
@@ -592,11 +683,13 @@ impl RustAlphaBetaEngine {
             depth,
             threads: available_root_threads(),
             nodes: 0,
-            tt: vec![TTEntry::default(); TT_SIZE],
+            tt: SharedTT::new(TT_SIZE),
+            stop_flag: Arc::new(AtomicBool::new(false)),
             killer_moves: vec![[None, None]; KILLER_PLY_CAPACITY],
             history_heuristic: vec![0; HISTORY_SIZE],
             capture_history: vec![0; HISTORY_SIZE * CAPTURE_HISTORY_PIECES],
             countermove: vec![None; HISTORY_SIZE],
+            conthist: vec![0; CONTHIST_PIECES * CONTHIST_PIECES],
             move_stack: vec![None; KILLER_PLY_CAPACITY],
             eval_stack: vec![0; KILLER_PLY_CAPACITY],
             eval_cache: vec![EvalCacheEntry::default(); EVAL_CACHE_SIZE],
@@ -662,8 +755,37 @@ impl RustAlphaBetaEngine {
         };
         self.nodes = 0;
         self.stopped = false;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        self.stop_flag = Arc::clone(&stop_flag);
         let search_start = Instant::now();
         self.deadline = time_budget.map(|budget| search_start + budget);
+
+        // Lazy SMP: spawn N-1 helper threads that search in parallel, sharing the TT.
+        let n_helpers = self.threads.saturating_sub(1).min(7);
+        let helper_handles: Vec<_> = if n_helpers > 0 && time_budget.is_some() {
+            let board_copy = board;
+            let rep_copy = repetition.clone();
+            (0..n_helpers).map(|_| {
+                let mut worker = self.worker_clone();
+                let stop = Arc::clone(&stop_flag);
+                let brd = board_copy;
+                let mut rep = rep_copy.clone();
+                let depth_limit = target_depth;
+                let deadline = self.deadline;
+                thread::spawn(move || {
+                    worker.stop_flag = stop;
+                    worker.deadline = deadline;
+                    for d in 1..=depth_limit {
+                        if worker.stop_flag.load(Ordering::Relaxed) { break; }
+                        worker.stopped = false;
+                        worker.ensure_ply_capacity(d as usize + 16);
+                        if worker.search_root(&brd, d, None, &mut rep).is_none() { break; }
+                    }
+                })
+            }).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut best_move: Option<ChessMove> = None;
         let mut best_score = 0;
@@ -717,6 +839,8 @@ impl RustAlphaBetaEngine {
             }
         }
 
+        stop_flag.store(true, Ordering::Relaxed);
+        for h in helper_handles { h.join().ok(); }
         self.deadline = None;
 
         let chosen = best_move
@@ -781,175 +905,18 @@ impl RustAlphaBetaEngine {
         repetition: &mut RepetitionTracker,
     ) -> Option<(i32, ChessMove)> {
         let tt_key = board_hash(board);
-        let tt_idx = tt_key as usize & TT_MASK;
-        let tt_move = {
-            let entry = &self.tt[tt_idx];
-            if entry.key == tt_key {
-                entry.best_move
-            } else {
-                None
-            }
-        };
+        let tt_move = self.tt.probe(tt_key).and_then(|e| e.best_move);
         let mut root_moves = self.scored_moves(board, tt_move, 0, false);
         if root_moves.is_empty() {
             return None;
         }
         root_moves.sort_unstable_by(|left, right| right.score.cmp(&left.score));
 
-        if !self.should_parallelize_root(depth, root_moves.len()) {
-            let score = self.negamax(board, depth, alpha, beta, 0, repetition)?;
-            let tt_idx2 = board_hash(board) as usize & TT_MASK;
-            let best_move = {
-                let entry = &self.tt[tt_idx2];
-                if entry.key == board_hash(board) {
-                    entry.best_move
-                } else {
-                    None
-                }
-            }
+        let score = self.negamax(board, depth, alpha, beta, 0, repetition)?;
+        let best_move = self.tt.probe(tt_key)
+            .and_then(|e| e.best_move)
             .or_else(|| MoveGen::new_legal(board).next())?;
-            return Some((score, best_move));
-        }
-
-        self.search_root_parallel(board, depth, alpha, beta, repetition, root_moves)
-    }
-
-    fn search_root_parallel(
-        &mut self,
-        board: &Board,
-        depth: i32,
-        alpha: i32,
-        beta: i32,
-        repetition: &mut RepetitionTracker,
-        root_moves: Vec<ScoredMove>,
-    ) -> Option<(i32, ChessMove)> {
-        let first_move = root_moves[0].chess_move;
-        let first_child = board.make_move_new(first_move);
-        let first_hash = board_hash(&first_child);
-        repetition.push(first_hash);
-        let mut best_score =
-            -self.negamax(&first_child, depth - 1, -beta, -alpha, 1, repetition)?;
-        repetition.pop(first_hash);
-        let mut best_move = first_move;
-        let current_alpha = alpha.max(best_score);
-
-        if current_alpha >= beta || root_moves.len() == 1 {
-            self.store_root_result(board, depth, best_score, alpha, beta, best_move);
-            return Some((best_score, best_move));
-        }
-
-        let remaining: Vec<ChessMove> = root_moves
-            .into_iter()
-            .skip(1)
-            .map(|entry| entry.chess_move)
-            .collect();
-        let worker_count = self.threads.min(remaining.len()).max(1);
-        let mut move_groups = vec![Vec::new(); worker_count];
-        for (index, chess_move) in remaining.into_iter().enumerate() {
-            move_groups[index % worker_count].push(chess_move);
-        }
-
-        let board_copy = *board;
-        let repetition_base = repetition.clone();
-        let chunk_results = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(move_groups.len());
-            for group in move_groups {
-                if group.is_empty() {
-                    continue;
-                }
-                let board = board_copy;
-                let repetition = repetition_base.clone();
-                let mut worker = self.worker_clone();
-                handles.push(scope.spawn(move || {
-                    worker.search_root_chunk(board, depth, current_alpha, beta, repetition, group)
-                }));
-            }
-
-            let mut results = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let chunk = handle.join().ok()??;
-                results.push(chunk);
-            }
-            Some(results)
-        })?;
-
-        for chunk in chunk_results {
-            self.nodes = self.nodes.saturating_add(chunk.nodes);
-            self.merge_tt(chunk.tt);
-            if let Some(chess_move) = chunk.best_move {
-                if chunk.best_score > best_score {
-                    best_score = chunk.best_score;
-                    best_move = chess_move;
-                }
-            }
-        }
-
-        self.store_root_result(board, depth, best_score, alpha, beta, best_move);
-        Some((best_score, best_move))
-    }
-
-    fn search_root_chunk(
-        &mut self,
-        board: Board,
-        depth: i32,
-        alpha: i32,
-        beta: i32,
-        repetition: RepetitionTracker,
-        moves: Vec<ChessMove>,
-    ) -> Option<RootChunkResult> {
-        let mut best_move = None;
-        let mut best_score = -INFINITY;
-        let mut local_alpha = alpha;
-
-        for chess_move in moves {
-            if self.should_stop() {
-                break;
-            }
-
-            let child = board.make_move_new(chess_move);
-            let child_hash = board_hash(&child);
-            let mut local_repetition = repetition.clone();
-            local_repetition.push(child_hash);
-
-            let mut score = -self.negamax(
-                &child,
-                depth - 1,
-                -local_alpha - 1,
-                -local_alpha,
-                1,
-                &mut local_repetition,
-            )?;
-            if score > local_alpha {
-                score = -self.negamax(
-                    &child,
-                    depth - 1,
-                    -beta,
-                    -local_alpha,
-                    1,
-                    &mut local_repetition,
-                )?;
-            }
-
-            if score > best_score {
-                best_score = score;
-                best_move = Some(chess_move);
-            }
-            if score > local_alpha {
-                local_alpha = score;
-            }
-        }
-
-        Some(RootChunkResult {
-            best_move,
-            best_score,
-            nodes: self.nodes,
-            tt: std::mem::take(&mut self.tt),
-        })
-    }
-
-    fn should_parallelize_root(&self, _depth: i32, _move_count: usize) -> bool {
-        // Disabled: TT clone overhead (48MB per worker) outweighs parallelism benefit
-        false
+        Some((score, best_move))
     }
 
     fn worker_clone(&self) -> Self {
@@ -957,61 +924,23 @@ impl RustAlphaBetaEngine {
             depth: self.depth,
             threads: 1,
             nodes: 0,
-            tt: self.tt.clone(),
-            killer_moves: self.killer_moves.clone(),
-            history_heuristic: self.history_heuristic.clone(),
-            capture_history: self.capture_history.clone(),
-            countermove: self.countermove.clone(),
-            move_stack: self.move_stack.clone(),
-            eval_stack: self.eval_stack.clone(),
-            eval_cache: self.eval_cache.clone(),
-            pawn_cache: self.pawn_cache.clone(),
+            tt: self.tt.clone(), // Arc::clone — shares same table, no copy
+            stop_flag: Arc::clone(&self.stop_flag),
+            killer_moves: vec![[None, None]; KILLER_PLY_CAPACITY],
+            history_heuristic: vec![0; HISTORY_SIZE],
+            capture_history: vec![0; HISTORY_SIZE * CAPTURE_HISTORY_PIECES],
+            countermove: vec![None; HISTORY_SIZE],
+            conthist: vec![0; CONTHIST_PIECES * CONTHIST_PIECES],
+            move_stack: vec![None; KILLER_PLY_CAPACITY],
+            eval_stack: vec![0; KILLER_PLY_CAPACITY],
+            eval_cache: vec![EvalCacheEntry::default(); EVAL_CACHE_SIZE],
+            pawn_cache: vec![PawnCacheEntry::default(); PAWN_CACHE_SIZE],
             deadline: self.deadline,
             stopped: false,
             opening_book: HashMap::new(), // Workers don't need the opening book
         }
     }
 
-    fn merge_tt(&mut self, other: Vec<TTEntry>) {
-        for (i, entry) in other.iter().enumerate() {
-            if entry.key != 0 {
-                let existing = &self.tt[i];
-                if existing.key == 0 || entry.depth >= existing.depth {
-                    self.tt[i] = *entry;
-                }
-            }
-        }
-    }
-
-    fn store_root_result(
-        &mut self,
-        board: &Board,
-        depth: i32,
-        score: i32,
-        alpha_original: i32,
-        beta_original: i32,
-        best_move: ChessMove,
-    ) {
-        let flag = if score <= alpha_original {
-            UPPER_BOUND
-        } else if score >= beta_original {
-            LOWER_BOUND
-        } else {
-            EXACT
-        };
-        let key = board_hash(board);
-        let idx = key as usize & TT_MASK;
-        let existing = &self.tt[idx];
-        if existing.key == 0 || depth >= existing.depth || existing.key == key {
-            self.tt[idx] = TTEntry {
-                key,
-                depth,
-                score,
-                flag,
-                best_move: Some(best_move),
-            };
-        }
-    }
 
     fn negamax(
         &mut self,
@@ -1068,15 +997,7 @@ impl RustAlphaBetaEngine {
         let alpha_original = alpha;
         let beta_original = beta;
         let tt_key = board_hash(board);
-        let tt_idx = tt_key as usize & TT_MASK;
-        let tt_entry = {
-            let entry = self.tt[tt_idx];
-            if entry.key == tt_key {
-                Some(entry)
-            } else {
-                None
-            }
-        };
+        let tt_entry = self.tt.probe(tt_key);
         let mut tt_move = tt_entry.and_then(|entry| entry.best_move);
 
         if let Some(entry) = tt_entry {
@@ -1101,12 +1022,7 @@ impl RustAlphaBetaEngine {
             };
             if iid_depth > 0 {
                 let _ = self.negamax(board, iid_depth, alpha, beta, ply, repetition);
-                let entry = &self.tt[tt_idx];
-                tt_move = if entry.key == tt_key {
-                    entry.best_move
-                } else {
-                    None
-                };
+                tt_move = self.tt.probe(tt_key).and_then(|e| e.best_move);
             }
         }
 
@@ -1283,11 +1199,24 @@ impl RustAlphaBetaEngine {
                     if !improving {
                         reduction += 1;
                     }
-                    // Reduce more for moves with bad history
+                    // Reduce more for moves with bad history; adjust for conthist
                     let hist = self.history_heuristic[mk];
-                    if hist < -2000 {
+                    let conthist_score = if ply > 0 {
+                        if let Some(prev_move) = self.move_stack.get(ply - 1).copied().flatten() {
+                            if let (Some(prev_piece), Some(curr_piece)) = (
+                                board.piece_on(prev_move.get_dest()),
+                                board.piece_on(chess_move.get_source()),
+                            ) {
+                                let prev_idx = conthist_key(prev_piece, prev_move.get_dest());
+                                let curr_idx = conthist_key(curr_piece, chess_move.get_dest());
+                                i32::from(self.conthist[prev_idx * CONTHIST_PIECES + curr_idx])
+                            } else { 0 }
+                        } else { 0 }
+                    } else { 0 };
+                    let combined = hist + conthist_score;
+                    if combined < -3000 {
                         reduction += 1;
-                    } else if hist > 8000 {
+                    } else if combined > 8000 {
                         reduction = (reduction - 1).max(0);
                     }
                     search_depth = (search_depth - reduction).max(0);
@@ -1342,6 +1271,23 @@ impl RustAlphaBetaEngine {
                     if ply > 0 {
                         if let Some(prev_move) = self.move_stack[ply - 1] {
                             self.countermove[move_key(prev_move) as usize] = Some(chess_move);
+                            // Update continuation history
+                            if let (Some(prev_piece), Some(curr_piece)) = (
+                                board.piece_on(prev_move.get_dest()),
+                                board.piece_on(chess_move.get_source()),
+                            ) {
+                                let prev_idx = conthist_key(prev_piece, prev_move.get_dest());
+                                let curr_idx = conthist_key(curr_piece, chess_move.get_dest());
+                                self.update_conthist(prev_idx, curr_idx, bonus);
+                                for previous in searched_quiets.iter().copied() {
+                                    if previous != chess_move {
+                                        if let Some(prev_piece2) = board.piece_on(previous.get_source()) {
+                                            let prev2_idx = conthist_key(prev_piece2, previous.get_dest());
+                                            self.update_conthist(prev_idx, prev2_idx, -bonus);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     for previous in searched_quiets.iter().copied() {
@@ -1375,17 +1321,7 @@ impl RustAlphaBetaEngine {
         } else {
             EXACT
         };
-        let new_entry = TTEntry {
-            key: tt_key,
-            depth: effective_depth,
-            score: best_score,
-            flag,
-            best_move,
-        };
-        let existing = &self.tt[tt_idx];
-        if existing.key == 0 || new_entry.depth >= existing.depth || existing.key == tt_key {
-            self.tt[tt_idx] = new_entry;
-        }
+        self.tt.store(tt_key, effective_depth, flag, best_score, best_move);
         Some(best_score)
     }
 
@@ -1493,6 +1429,10 @@ impl RustAlphaBetaEngine {
         }
         if self.nodes & 1023 != 0 {
             return false;
+        }
+        if self.stop_flag.load(Ordering::Relaxed) {
+            self.stopped = true;
+            return true;
         }
         if let Some(deadline) = self.deadline {
             if Instant::now() >= deadline {
@@ -1789,6 +1729,17 @@ impl RustAlphaBetaEngine {
                 {
                     score += 200_000;
                 }
+                // Continuation history: (prev_piece×prev_dest, curr_piece×curr_dest)
+                if is_quiet {
+                    if let (Some(prev_piece), Some(curr_piece)) = (
+                        board.piece_on(prev_move.get_dest()),
+                        board.piece_on(chess_move.get_source()),
+                    ) {
+                        let prev_idx = conthist_key(prev_piece, prev_move.get_dest());
+                        let curr_idx = conthist_key(curr_piece, chess_move.get_dest());
+                        score += i32::from(self.conthist[prev_idx * CONTHIST_PIECES + curr_idx]);
+                    }
+                }
             }
         }
 
@@ -1825,6 +1776,14 @@ impl RustAlphaBetaEngine {
         *history = updated.clamp(-CAPTURE_HISTORY_LIMIT, CAPTURE_HISTORY_LIMIT) as i16;
     }
 
+    fn update_conthist(&mut self, prev_idx: usize, curr_idx: usize, bonus: i32) {
+        let entry = &mut self.conthist[prev_idx * CONTHIST_PIECES + curr_idx];
+        let h = i32::from(*entry);
+        let clamped = bonus.clamp(-CONTHIST_LIMIT, CONTHIST_LIMIT);
+        let updated = h + clamped - h * clamped.abs() / CONTHIST_LIMIT;
+        *entry = updated.clamp(-CONTHIST_LIMIT, CONTHIST_LIMIT) as i16;
+    }
+
     fn ensure_ply_capacity(&mut self, size: usize) {
         if self.killer_moves.len() < size {
             self.killer_moves.resize(size, [None, None]);
@@ -1856,11 +1815,7 @@ impl RustAlphaBetaEngine {
 
         for _ in 0..depth {
             let key = board_hash(&board);
-            let idx = key as usize & TT_MASK;
-            let entry = &self.tt[idx];
-            if entry.key != key {
-                break;
-            }
+            let Some(entry) = self.tt.probe(key) else { break };
             let Some(best_move) = entry.best_move else {
                 break;
             };
@@ -1921,6 +1876,10 @@ fn move_key(chess_move: ChessMove) -> u16 {
         _ => 0,
     };
     (source << 10) | (dest << 4) | promotion
+}
+
+fn conthist_key(piece: Piece, sq: Square) -> usize {
+    piece.to_index() * 64 + sq.to_index()
 }
 
 fn capture_piece_index(piece: Piece) -> usize {
