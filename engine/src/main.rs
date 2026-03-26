@@ -4,12 +4,180 @@
 
 use std::io::{self, BufRead, Write};
 
+// ─── NNUE ─────────────────────────────────────────────────────────────────────
+static NNUE_DATA: &[u8] = include_bytes!("../nn.nnue");
+
+const NNUE_FT_FEATURES: usize = 41024;
+const NNUE_FT_DIMS: usize = 256;
+const NNUE_L1_DIMS: usize = 32;
+const NNUE_L2_IN: usize = 16;   // L2 takes first 16 outputs from L1
+const NNUE_L2_DIMS: usize = 32;
+const NNUE_FT_CLIP: i32 = 8128; // 127 * 64 — FT accumulator clamp value
+const NNUE_L1_SHIFT: i32 = 21;
+const NNUE_L2_SHIFT: i32 = 21;
+const NNUE_FV_SCALE: i32 = 16;
+const NNUE_OUT_SCALE: i32 = 16256; // 127 * 128
+
+struct NnueWeights {
+    ft_biases: Box<[i32; NNUE_FT_DIMS]>,
+    ft_weights: Box<[i16]>,           // [NNUE_FT_FEATURES * NNUE_FT_DIMS]
+    l1_biases: [i32; NNUE_L1_DIMS],
+    l1_weights: Box<[i8]>,            // [NNUE_L1_DIMS * 512]
+    l2_biases: [i32; NNUE_L2_DIMS],
+    l2_weights: [i8; NNUE_L2_IN * NNUE_L2_DIMS], // row-major: [output][input]
+    out_bias: i32,
+    out_weights: [i8; NNUE_L2_DIMS],
+}
+
+fn load_nnue() -> Option<NnueWeights> {
+    let d = NNUE_DATA;
+    if d.len() < 13 { return None; }
+    let desc_len = u32::from_le_bytes(d[8..12].try_into().ok()?) as usize;
+    let off = 12 + desc_len;
+
+    // FT section layout: hash(4) + biases(256×4) + weights(41024×256×2)
+    let ft_b = off + 4;
+    let ft_w = ft_b + NNUE_FT_DIMS * 4;
+    let net  = ft_w + NNUE_FT_FEATURES * NNUE_FT_DIMS * 2;
+    if d.len() < net + 4 + NNUE_L1_DIMS * 4 + NNUE_L1_DIMS * 512 + 676 { return None; }
+
+    let mut ft_biases = Box::new([0i32; NNUE_FT_DIMS]);
+    for i in 0..NNUE_FT_DIMS {
+        ft_biases[i] = i32::from_le_bytes(d[ft_b+i*4..ft_b+i*4+4].try_into().ok()?);
+    }
+    let ft_weights = d[ft_w..ft_w+NNUE_FT_FEATURES*NNUE_FT_DIMS*2]
+        .chunks_exact(2).map(|b| i16::from_le_bytes([b[0],b[1]]))
+        .collect::<Vec<_>>().into_boxed_slice();
+
+    // Network section: hash(4) + l1_biases(32×4) + l1_weights(32×512)
+    let l1_b = net + 4;
+    let l1_w = l1_b + NNUE_L1_DIMS * 4;
+    let mut l1_biases = [0i32; NNUE_L1_DIMS];
+    for i in 0..NNUE_L1_DIMS {
+        l1_biases[i] = i32::from_le_bytes(d[l1_b+i*4..l1_b+i*4+4].try_into().ok()?);
+    }
+    let l1_weights = d[l1_w..l1_w+NNUE_L1_DIMS*512]
+        .iter().map(|&b| b as i8).collect::<Vec<_>>().into_boxed_slice();
+
+    // Remainder: l2_biases(32×4) + l2_weights(512) + out_bias(4) + out_weights(32)
+    let l2_b = l1_w + NNUE_L1_DIMS * 512;
+    let l2_w = l2_b + NNUE_L2_DIMS * 4;
+    let out_b = l2_w + NNUE_L2_IN * NNUE_L2_DIMS;
+    let out_w = out_b + 4;
+    let mut l2_biases = [0i32; NNUE_L2_DIMS];
+    for i in 0..NNUE_L2_DIMS {
+        l2_biases[i] = i32::from_le_bytes(d[l2_b+i*4..l2_b+i*4+4].try_into().ok()?);
+    }
+    let mut l2_weights = [0i8; NNUE_L2_IN * NNUE_L2_DIMS];
+    for i in 0..NNUE_L2_IN * NNUE_L2_DIMS { l2_weights[i] = d[l2_w+i] as i8; }
+    let out_bias = i32::from_le_bytes(d[out_b..out_b+4].try_into().ok()?);
+    let mut out_weights = [0i8; NNUE_L2_DIMS];
+    for i in 0..NNUE_L2_DIMS { out_weights[i] = d[out_w+i] as i8; }
+
+    Some(NnueWeights { ft_biases, ft_weights, l1_biases, l1_weights,
+                       l2_biases, l2_weights, out_bias, out_weights })
+}
+
+static NNUE: std::sync::OnceLock<Option<NnueWeights>> = std::sync::OnceLock::new();
+
+fn get_nnue() -> Option<&'static NnueWeights> {
+    NNUE.get_or_init(load_nnue).as_ref()
+}
+
+#[inline(never)]
+fn nnue_eval(nnue: &NnueWeights, board: &Board) -> i32 {
+    let stm = board.side_to_move();
+    let them = !stm;
+    let flip_stm  = stm  == Color::Black;
+    let flip_them = them == Color::Black;
+
+    // Compute FT accumulators for both perspectives
+    let mut acc_stm  = *nnue.ft_biases.as_ref();
+    let mut acc_them = *nnue.ft_biases.as_ref();
+
+    // HalfKP feature: king_sq * 641 + piece_type_idx * 128 + piece_color_idx * 64 + piece_sq
+    // piece_type_idx: Pawn=0, Knight=1, Bishop=2, Rook=3, Queen=4 (no kings)
+    // piece_color_idx: 0=ours, 1=theirs (relative to perspective)
+    let ksq_stm  = {
+        let sq = piece_bb(board, stm,  Piece::King).into_iter().next().map_or(0, |s| s.to_index());
+        if flip_stm  { sq ^ 56 } else { sq }
+    };
+    let ksq_them = {
+        let sq = piece_bb(board, them, Piece::King).into_iter().next().map_or(0, |s| s.to_index());
+        if flip_them { sq ^ 56 } else { sq }
+    };
+
+    for &piece_type in &[Piece::Pawn, Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen] {
+        let pt = piece_type.to_index(); // 0..4
+        for &color in &[Color::White, Color::Black] {
+            for sq in piece_bb(board, color, piece_type) {
+                let raw_sq = sq.to_index();
+                let sq_stm  = if flip_stm  { raw_sq ^ 56 } else { raw_sq };
+                let sq_them = if flip_them { raw_sq ^ 56 } else { raw_sq };
+                let our_stm  = color == stm;
+                let our_them = color == them;
+                let ci_stm  = if our_stm  { 0 } else { 1 };
+                let ci_them = if our_them { 0 } else { 1 };
+                let feat_stm  = ksq_stm  * 641 + (pt * 2 + ci_stm)  * 64 + sq_stm;
+                let feat_them = ksq_them * 641 + (pt * 2 + ci_them) * 64 + sq_them;
+                let base_stm  = feat_stm  * NNUE_FT_DIMS;
+                let base_them = feat_them * NNUE_FT_DIMS;
+                for i in 0..NNUE_FT_DIMS {
+                    acc_stm[i]  = acc_stm[i].wrapping_add(nnue.ft_weights[base_stm  + i] as i32);
+                    acc_them[i] = acc_them[i].wrapping_add(nnue.ft_weights[base_them + i] as i32);
+                }
+            }
+        }
+    }
+
+    // Clipped ReLU: [0, 8128]
+    let mut ft_cr = [0i16; 512];
+    for i in 0..NNUE_FT_DIMS {
+        ft_cr[i]             = acc_stm[i].clamp(0, NNUE_FT_CLIP) as i16;
+        ft_cr[NNUE_FT_DIMS+i] = acc_them[i].clamp(0, NNUE_FT_CLIP) as i16;
+    }
+
+    // L1: 512 → 32
+    let mut l1_out = [0u8; NNUE_L1_DIMS];
+    for o in 0..NNUE_L1_DIMS {
+        let mut sum = nnue.l1_biases[o];
+        let base = o * 512;
+        for i in 0..512 {
+            sum = sum.wrapping_add((ft_cr[i] as i32).wrapping_mul(nnue.l1_weights[base+i] as i32));
+        }
+        l1_out[o] = ((sum >> NNUE_L1_SHIFT).clamp(0, 127)) as u8;
+    }
+
+    // L2: 16 → 32 (uses first 16 outputs of L1)
+    let mut l2_out = [0u8; NNUE_L2_DIMS];
+    for o in 0..NNUE_L2_DIMS {
+        let mut sum = nnue.l2_biases[o];
+        for i in 0..NNUE_L2_IN {
+            sum = sum.wrapping_add((l1_out[i] as i32).wrapping_mul(nnue.l2_weights[o*NNUE_L2_IN+i] as i32));
+        }
+        l2_out[o] = ((sum >> NNUE_L2_SHIFT).clamp(0, 127)) as u8;
+    }
+
+    // Output layer
+    let mut raw = nnue.out_bias as i64;
+    for i in 0..NNUE_L2_DIMS {
+        raw += (l2_out[i] as i64) * (nnue.out_weights[i] as i64);
+    }
+
+    // Scale to centipawns
+    ((raw * NNUE_FV_SCALE as i64 / NNUE_OUT_SCALE as i64) as i32)
+}
+// ─── End NNUE ──────────────────────────────────────────────────────────────────
+
 fn send(msg: &str) {
     println!("{}", msg);
     io::stdout().flush().ok();
 }
 
 fn main() {
+    // Pre-load NNUE at startup to avoid lazy-load penalty on first search
+    let _ = get_nnue();
+
     let stdin = io::stdin();
     let mut engine = RustAlphaBetaEngine::new(64);
     let mut root_fen = String::from("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
@@ -1449,6 +1617,13 @@ impl RustAlphaBetaEngine {
         let cached = &self.eval_cache[eval_idx];
         if cached.key == board_key {
             return cached.score;
+        }
+
+        // Use NNUE if available
+        if let Some(nnue) = get_nnue() {
+            let score = nnue_eval(nnue, board);
+            self.eval_cache[eval_idx] = EvalCacheEntry { key: board_key, score };
+            return score;
         }
 
         let phase = game_phase(board);
